@@ -1,0 +1,546 @@
+
+const db = require("../config/db");
+const crypto = require("crypto");
+
+// =====================================================
+// CREATE NEW ORDER
+// =====================================================
+
+const createOrder = async (req, res) => {
+  let connection;
+
+  try {
+    const userId = req.user.id;
+
+    const {
+      customer,
+      items,
+      paymentMethod,
+    } = req.body;
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Your cart is empty.",
+      });
+    }
+
+    if (!customer?.address || !customer?.city) {
+      return res.status(400).json({
+        success: false,
+        message: "Delivery address and city are required.",
+      });
+    }
+
+    if (!["cod", "online"].includes(paymentMethod)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment method.",
+      });
+    }
+
+    // Validate quantities and product IDs
+    for (const item of items) {
+      if (
+        !Number.isInteger(Number(item.product_id)) ||
+        Number(item.product_id) <= 0 ||
+        !Number.isInteger(Number(item.quantity)) ||
+        Number(item.quantity) <= 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product or quantity.",
+        });
+      }
+    }
+
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+
+    let subtotal = 0;
+    const verifiedItems = [];
+
+    // -----------------------------------------------
+    // VERIFY PRODUCTS AND LOCK STOCK ROWS
+    // -----------------------------------------------
+
+    for (const item of items) {
+      const productId = Number(item.product_id);
+      const quantity = Number(item.quantity);
+
+      let unitPrice;
+      let availableStock;
+      let weight = null;
+      let variantId = null;
+
+      if (item.variant_id !== null &&
+          item.variant_id !== undefined) {
+
+        variantId = Number(item.variant_id);
+
+        if (!Number.isInteger(variantId) || variantId <= 0) {
+          throw new Error("Invalid product variant.");
+        }
+
+        const [variants] = await connection.execute(
+          `SELECT
+             id,
+             product_id,
+             weight,
+             price,
+             discount_price,
+             stock_quantity,
+             status
+           FROM product_variants
+           WHERE id = ? AND product_id = ?
+           FOR UPDATE`,
+          [variantId, productId]
+        );
+
+        if (variants.length === 0) {
+          throw new Error("Selected product weight was not found.");
+        }
+
+        const variant = variants[0];
+
+        if (variant.status !== "active") {
+          throw new Error(
+            `${variant.weight} variant is no longer available.`
+          );
+        }
+
+        availableStock = Number(variant.stock_quantity || 0);
+        weight = variant.weight;
+
+        unitPrice =
+          variant.discount_price !== null &&
+          Number(variant.discount_price) > 0
+            ? Number(variant.discount_price)
+            : Number(variant.price);
+
+      } else {
+        // Legacy products without variants
+        const [products] = await connection.execute(
+          `SELECT
+             id,
+             name,
+             price,
+             discount_price,
+             stock_quantity,
+             status
+           FROM products
+           WHERE id = ?
+           FOR UPDATE`,
+          [productId]
+        );
+
+        if (products.length === 0) {
+          throw new Error("Product not found.");
+        }
+
+        const product = products[0];
+
+        if (product.status !== "active") {
+          throw new Error(`${product.name} is not available.`);
+        }
+
+        availableStock = Number(product.stock_quantity || 0);
+
+        unitPrice =
+          product.discount_price !== null &&
+          Number(product.discount_price) > 0
+            ? Number(product.discount_price)
+            : Number(product.price);
+      }
+
+      if (availableStock < quantity) {
+        throw new Error(
+          `Insufficient stock for ${weight || "selected product"}. Available stock: ${availableStock}.`
+        );
+      }
+
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        throw new Error("Invalid product price.");
+      }
+
+      const itemSubtotal = Number(
+        (unitPrice * quantity).toFixed(2)
+      );
+
+      subtotal = Number(
+        (subtotal + itemSubtotal).toFixed(2)
+      );
+
+      verifiedItems.push({
+        productId,
+        variantId,
+        weight,
+        quantity,
+        unitPrice,
+        itemSubtotal,
+        previousStock: availableStock,
+      });
+    }
+
+    // -----------------------------------------------
+    // DELIVERY FEE
+    // -----------------------------------------------
+
+    const deliveryFee = subtotal >= 5000 ? 0 : 350;
+
+    const total = Number(
+      (subtotal + deliveryFee).toFixed(2)
+    );
+
+    // -----------------------------------------------
+    // CREATE ORDER
+    // -----------------------------------------------
+
+    const orderNumber =
+      `PT-${Date.now()}-${crypto.randomBytes(3)
+        .toString("hex")
+        .toUpperCase()}`;
+
+    const paymentMethodDb =
+      paymentMethod === "cod"
+        ? "cash_on_delivery"
+        : "online";
+
+    const shippingAddress = String(
+      customer.address
+    ).trim();
+
+    const shippingCity = String(
+      customer.city
+    ).trim();
+
+    const postalCode = customer.postalCode
+      ? String(customer.postalCode).trim()
+      : null;
+
+    const [orderResult] = await connection.execute(
+      `INSERT INTO orders (
+        user_id,
+        order_number,
+        subtotal,
+        delivery_fee,
+        total,
+        payment_method,
+        payment_status,
+        order_status,
+        shipping_address,
+        shipping_city,
+        shipping_postal_code
+      ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 'pending', ?, ?, ?)`,
+      [
+        userId,
+        orderNumber,
+        subtotal,
+        deliveryFee,
+        total,
+        paymentMethodDb,
+        shippingAddress,
+        shippingCity,
+        postalCode,
+      ]
+    );
+
+    const orderId = orderResult.insertId;
+
+    // -----------------------------------------------
+    // INSERT ORDER ITEMS AND REDUCE STOCK
+    // -----------------------------------------------
+
+    for (const item of verifiedItems) {
+      await connection.execute(
+        `INSERT INTO order_items (
+          order_id,
+          product_id,
+          variant_id,
+          weight,
+          quantity,
+          unit_price,
+          subtotal
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          orderId,
+          item.productId,
+          item.variantId,
+          item.weight,
+          item.quantity,
+          item.unitPrice,
+          item.itemSubtotal,
+        ]
+      );
+
+      if (item.variantId !== null) {
+        // Reduce selected variant stock only
+        const [updateResult] = await connection.execute(
+          `UPDATE product_variants
+           SET stock_quantity = stock_quantity - ?
+           WHERE id = ?
+             AND product_id = ?
+             AND stock_quantity >= ?`,
+          [
+            item.quantity,
+            item.variantId,
+            item.productId,
+            item.quantity,
+          ]
+        );
+
+        if (updateResult.affectedRows !== 1) {
+          throw new Error(
+            "Unable to update variant stock. Please try again."
+          );
+        }
+      } else {
+        // Legacy product stock
+        const [updateResult] = await connection.execute(
+          `UPDATE products
+           SET stock_quantity = stock_quantity - ?
+           WHERE id = ?
+             AND stock_quantity >= ?`,
+          [
+            item.quantity,
+            item.productId,
+            item.quantity,
+          ]
+        );
+
+        if (updateResult.affectedRows !== 1) {
+          throw new Error(
+            "Unable to update product stock. Please try again."
+          );
+        }
+      }
+
+      // Record the order stock movement in the same transaction.
+      await connection.execute(
+        `INSERT INTO stock_movements
+          (product_id, variant_id, change_quantity, previous_quantity, new_quantity, reason, admin_id)
+         VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+        [
+          item.productId,
+          item.variantId,
+          -item.quantity,
+          item.previousStock,
+          item.previousStock - item.quantity,
+          `Order ${orderNumber}`,
+        ]
+      );
+    }
+
+    await connection.commit();
+
+    return res.status(201).json({
+      success: true,
+      message: "Order placed successfully.",
+      order: {
+        id: orderId,
+        order_number: orderNumber,
+        subtotal,
+        delivery_fee: deliveryFee,
+        total,
+        payment_method: paymentMethodDb,
+        payment_status: "pending",
+        order_status: "pending",
+        items: verifiedItems,
+      },
+    });
+
+  } catch (error) {
+    if (connection) {
+      await connection.rollback();
+    }
+
+    console.error("Create Order Error:", error);
+
+    return res.status(400).json({
+      success: false,
+      message: error.message || "Unable to place order.",
+    });
+
+  } finally {
+    if (connection) {
+      connection.release();
+    }
+  }
+};
+
+// =====================================================
+// GET LOGGED-IN CUSTOMER ORDERS
+// =====================================================
+
+const getMyOrders = async (req, res) => {
+  try {
+    const userId = req.user.id;
+
+    const [orders] = await db.execute(
+      `SELECT
+        id,
+        order_number,
+        subtotal,
+        delivery_fee,
+        total,
+        payment_method,
+        payment_status,
+        order_status,
+        shipping_address,
+        shipping_city,
+        shipping_postal_code,
+        created_at
+      FROM orders
+      WHERE user_id = ?
+      ORDER BY created_at DESC`,
+      [userId]
+    );
+
+    if (orders.length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "No orders found.",
+        totalOrders: 0,
+        orders: [],
+      });
+    }
+
+    const orderIds = orders.map((order) => order.id);
+    const placeholders = orderIds.map(() => "?").join(",");
+
+    const [items] = await db.execute(
+  `SELECT
+      oi.id,
+      oi.order_id,
+      oi.product_id,
+      oi.variant_id,
+      oi.weight,
+      oi.quantity,
+      oi.unit_price,
+      oi.subtotal,
+      p.name AS product_name,
+      p.image AS product_image
+   FROM order_items oi
+   LEFT JOIN products p ON oi.product_id = p.id
+   WHERE oi.order_id IN (${placeholders})
+   ORDER BY oi.id ASC`,
+  orderIds
+);
+
+    const formattedOrders = orders.map((order) => ({
+      ...order,
+      items: items.filter(
+        (item) => item.order_id === order.id
+      ),
+    }));
+
+    return res.status(200).json({
+      success: true,
+      message: "Customer orders retrieved successfully.",
+      totalOrders: formattedOrders.length,
+      orders: formattedOrders,
+    });
+
+  } catch (error) {
+    console.error("Get Customer Orders Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retrieve orders.",
+    });
+  }
+};
+
+// =====================================================
+// GET SINGLE ORDER DETAILS
+// =====================================================
+
+
+const getOrderById = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const orderId = req.params.id;
+
+    // Validate order ID
+    if (!/^\d+$/.test(orderId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid order ID.",
+      });
+    }
+
+    // Get order belonging to logged-in customer
+    const [orders] = await db.execute(
+      `SELECT
+        id,
+        order_number,
+        subtotal,
+        delivery_fee,
+        total,
+        payment_method,
+        payment_status,
+        order_status,
+        shipping_address,
+        shipping_city,
+        shipping_postal_code,
+        created_at,
+        updated_at
+      FROM orders
+      WHERE id = ? AND user_id = ?
+      LIMIT 1`,
+      [orderId, userId]
+    );
+
+    if (orders.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Order not found.",
+      });
+    }
+
+    // Get order items including selected weight
+    const [items] = await db.execute(
+      `SELECT
+        oi.id,
+        oi.order_id,
+        oi.product_id,
+        oi.variant_id,
+        oi.weight,
+        oi.quantity,
+        oi.unit_price,
+        oi.subtotal,
+        p.name AS product_name,
+        p.image AS product_image
+      FROM order_items oi
+      LEFT JOIN products p
+        ON oi.product_id = p.id
+      WHERE oi.order_id = ?
+      ORDER BY oi.id ASC`,
+      [orderId]
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Order details retrieved successfully.",
+      order: {
+        ...orders[0],
+        items,
+      },
+    });
+
+  } catch (error) {
+    console.error("Get Order Details Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retrieve order details.",
+    });
+  }
+};
+
+
+module.exports = {
+  createOrder,
+  getMyOrders,
+  getOrderById,
+};
