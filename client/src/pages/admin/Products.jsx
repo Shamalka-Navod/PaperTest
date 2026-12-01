@@ -16,7 +16,7 @@ import {
 import api from "../../services/api";
 
 // Available product weights
-const WEIGHT_OPTIONS = ["50g", "100g", "250g", "500g", "1kg"];
+const WEIGHT_OPTIONS = ["25g", "50g", "100g", "250g", "500g", "1kg"];
 
 // Initial form
 const initialForm = {
@@ -141,6 +141,7 @@ function Products() {
 
       variants: (product.variants || []).map((variant) => ({
         weight: variant.weight,
+        product_code: variant.product_code || variant.product_number || "",
         price: String(variant.price),
         discount_price: variant.discount_price ?? "",
         stock_quantity: String(variant.stock_quantity ?? 0),
@@ -204,6 +205,7 @@ function Products() {
           ...prev.variants,
           {
             weight,
+            product_code: "",
             price: "",
             discount_price: "",
             stock_quantity: "0",
@@ -277,6 +279,24 @@ function Products() {
     }
 
     for (const variant of form.variants) {
+      const productCode = String(variant.product_code || "").trim();
+      if (!productCode) {
+        showError(`Enter the existing Product Number for ${variant.weight}.`);
+        return false;
+      }
+
+      const duplicateCode = products.some((product) =>
+        (product.variants || []).some((existingVariant) =>
+          String(existingVariant.product_code || existingVariant.product_number || "").trim().toLowerCase() === productCode.toLowerCase() &&
+          !(editingId === product.id && existingVariant.weight === variant.weight)
+        )
+      );
+
+      if (duplicateCode) {
+        showError(`Product Number ${productCode} is already used. Enter the correct unique existing number.`);
+        return false;
+      }
+
       const price = Number(variant.price);
 
       const discount =
@@ -683,7 +703,9 @@ function Products() {
                         <p className="font-bold">{product.name}</p>
 
                         <p className="text-xs text-gray-500 mt-1">
-                          ID: #{product.id}
+                          {variants.length
+                            ? `${variants.length} weight variant${variants.length > 1 ? "s" : ""}`
+                            : "Standard product"}
                         </p>
                       </td>
 
@@ -713,6 +735,10 @@ function Products() {
                                   key={variant.id || variant.weight}
                                   className="flex flex-col gap-1"
                                 >
+                                  <span className="text-white text-xs font-semibold">
+                                    Product No: {variant.product_code || variant.product_number || "Not assigned"}
+                                  </span>
+
                                   <span className="text-[#D4A63A] font-bold">
                                     {variant.weight}
                                   </span>
@@ -956,7 +982,7 @@ function Products() {
                   </h3>
 
                   <p className="text-gray-500 text-xs mt-1">
-                    Select available weights and enter separate prices and stock.
+                    Select weights. Enter the existing Product Number separately for every weight, with its own price and stock.
                   </p>
                 </div>
 
@@ -1008,6 +1034,26 @@ function Products() {
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+
+                        <FormField label="Existing Product Number (e.g. P0040)" required>
+                          <input
+                            type="text"
+                            value={variant.product_code || ""}
+                            onChange={(e) =>
+                              updateVariant(
+                                variant.weight,
+                                "product_code",
+                                e.target.value.toUpperCase().trim()
+                              )
+                            }
+                            placeholder="Enter old number, e.g. P0040"
+                            className="form-input"
+                            required
+                          />
+                          <p className="text-gray-500 text-xs mt-2">
+                            Use your existing stock/product-list number. This field does not generate a new number.
+                          </p>
+                        </FormField>
 
                         <FormField label="Normal Price (Rs.)" required>
                           <input

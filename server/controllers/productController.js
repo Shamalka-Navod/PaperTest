@@ -3,7 +3,7 @@ const db = require("../config/db");
 const fs = require("fs");
 const path = require("path");
 
-const ALLOWED_WEIGHTS = ["50g", "100g", "250g", "500g", "1kg"];
+const ALLOWED_WEIGHTS = ["25g", "50g", "100g", "250g", "500g", "1kg"];
 
 // -----------------------------------------------------
 // HELPER: Parse and validate variants
@@ -26,9 +26,29 @@ const parseVariants = (rawVariants) => {
   }
 
   const usedWeights = new Set();
+  const usedProductCodes = new Set();
 
   return variants.map((variant) => {
     const weight = String(variant.weight || "").trim();
+    const product_code = String(
+      variant.product_code || variant.product_number || ""
+    ).trim().toUpperCase();
+
+    if (!product_code) {
+      throw new Error(`Existing Product Number is required for ${weight}.`);
+    }
+
+    if (!/^P\d{4,}$/.test(product_code)) {
+      throw new Error(
+        `Use your existing number format (example: P0040) for ${weight}.`
+      );
+    }
+
+    if (usedProductCodes.has(product_code)) {
+      throw new Error(`Duplicate Product Number: ${product_code}`);
+    }
+
+    usedProductCodes.add(product_code);
 
     if (!ALLOWED_WEIGHTS.includes(weight)) {
       throw new Error(`Invalid weight: ${weight}`);
@@ -41,6 +61,7 @@ const parseVariants = (rawVariants) => {
     usedWeights.add(weight);
 
     const price = Number(variant.price);
+
     const discountPrice =
       variant.discount_price === "" ||
       variant.discount_price === null ||
@@ -71,6 +92,7 @@ const parseVariants = (rawVariants) => {
     }
 
     return {
+      product_code,
       weight,
       price,
       discount_price: discountPrice,
@@ -94,11 +116,11 @@ const attachVariants = async (products, publicOnly = false) => {
     : "";
 
   const [variants] = await db.execute(
-    `SELECT id, product_id, weight, price, discount_price,
+    `SELECT id, product_id, product_code, weight, price, discount_price,
             stock_quantity, status
      FROM product_variants
      WHERE product_id IN (${placeholders}) ${statusCondition}
-     ORDER BY FIELD(weight, '50g', '100g', '250g', '500g', '1kg')`,
+     ORDER BY FIELD(weight, '25g', '50g', '100g', '250g', '500g', '1kg')`,
     ids
   );
 
@@ -117,10 +139,11 @@ const insertVariants = async (connection, productId, variants) => {
   for (const variant of variants) {
     await connection.execute(
       `INSERT INTO product_variants
-       (product_id, weight, price, discount_price, stock_quantity, status)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+       (product_id, product_code, weight, price, discount_price, stock_quantity, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         productId,
+        variant.product_code,
         variant.weight,
         variant.price,
         variant.discount_price,
@@ -385,12 +408,14 @@ const addProduct = async (req, res) => {
       stock = legacy.stock_quantity;
     } else {
       normalPrice = Number(price);
+
       discountPrice =
         discount_price === "" ||
         discount_price === undefined ||
         discount_price === null
           ? null
           : Number(discount_price);
+
       stock = Number(stock_quantity ?? 0);
     }
 
@@ -422,7 +447,11 @@ const addProduct = async (req, res) => {
 
     let categoryId = null;
 
-    if (category_id !== "" && category_id !== undefined && category_id !== null) {
+    if (
+      category_id !== "" &&
+      category_id !== undefined &&
+      category_id !== null
+    ) {
       categoryId = Number(category_id);
 
       if (!Number.isInteger(categoryId) || categoryId <= 0) {
@@ -686,11 +715,7 @@ const updateProduct = async (req, res) => {
 
     await connection.commit();
 
-    if (
-      req.file &&
-      current.image &&
-      current.image !== image
-    ) {
+    if (req.file && current.image && current.image !== image) {
       removeProductImage(current.image);
     }
 

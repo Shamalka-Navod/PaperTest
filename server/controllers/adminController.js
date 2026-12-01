@@ -1,3 +1,4 @@
+
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const db = require("../config/db");
@@ -10,7 +11,6 @@ const adminLogin = async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    // Validate input
     if (!email || !password) {
       return res.status(400).json({
         success: false,
@@ -18,7 +18,6 @@ const adminLogin = async (req, res) => {
       });
     }
 
-    // Find admin
     const [admins] = await db.execute(
       "SELECT * FROM admins WHERE email = ? LIMIT 1",
       [email]
@@ -33,7 +32,6 @@ const adminLogin = async (req, res) => {
 
     const admin = admins[0];
 
-    // Check password
     const passwordMatch = await bcrypt.compare(
       password,
       admin.password
@@ -46,7 +44,6 @@ const adminLogin = async (req, res) => {
       });
     }
 
-    // Create JWT token
     const token = jwt.sign(
       {
         id: admin.id,
@@ -59,7 +56,6 @@ const adminLogin = async (req, res) => {
       }
     );
 
-    // Send response
     res.status(200).json({
       success: true,
       message: "Admin login successful",
@@ -82,6 +78,11 @@ const adminLogin = async (req, res) => {
     });
   }
 };
+
+// =====================================================
+// CREATE ADMIN
+// =====================================================
+
 const createAdmin = async (req, res) => {
   try {
     const {
@@ -99,7 +100,6 @@ const createAdmin = async (req, res) => {
       });
     }
 
-    // Check existing admin
     const [existingAdmin] = await db.execute(
       "SELECT id FROM admins WHERE email = ?",
       [email]
@@ -112,10 +112,8 @@ const createAdmin = async (req, res) => {
       });
     }
 
-    // Hash password
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Insert admin
     const [result] = await db.execute(
       `INSERT INTO admins
       (first_name, last_name, email, phone, password)
@@ -143,6 +141,7 @@ const createAdmin = async (req, res) => {
     });
   }
 };
+
 // =====================================================
 // ADMIN DASHBOARD STATISTICS
 // =====================================================
@@ -151,61 +150,107 @@ const getDashboardStats = async (req, res) => {
   try {
     // Total Products
     const [products] = await db.execute(
-      "SELECT COUNT(*) AS totalProducts FROM products WHERE status = 'active'"
+      `SELECT COUNT(*) AS totalProducts
+       FROM products
+       WHERE status = 'active'`
     );
 
     // Total Categories
     const [categories] = await db.execute(
-      "SELECT COUNT(*) AS totalCategories FROM categories WHERE status = 'active'"
+      `SELECT COUNT(*) AS totalCategories
+       FROM categories
+       WHERE status = 'active'`
     );
 
     // Total Customers
     const [customers] = await db.execute(
-      "SELECT COUNT(*) AS totalCustomers FROM users"
+      `SELECT COUNT(*) AS totalCustomers
+       FROM users`
     );
 
-    // Total Orders
+    // =================================================
+    // TOTAL ORDERS
+    // Cancelled orders are NOT included
+    // =================================================
+
     const [orders] = await db.execute(
-      "SELECT COUNT(*) AS totalOrders FROM orders"
+      `SELECT COUNT(*) AS totalOrders
+       FROM orders
+       WHERE LOWER(COALESCE(order_status, '')) <> 'cancelled'`
     );
 
-    // Pending Orders
+    // =================================================
+    // PENDING ORDERS
+    // Cancelled orders are NOT included
+    // =================================================
+
     const [pendingOrders] = await db.execute(
-      "SELECT COUNT(*) AS pendingOrders FROM orders WHERE order_status = 'pending'"
+      `SELECT COUNT(*) AS pendingOrders
+       FROM orders
+       WHERE LOWER(COALESCE(order_status, '')) = 'pending'`
     );
 
-    // Total Sales
+    // =================================================
+    // TOTAL SALES
+    // Cancelled orders are NOT included
+    // =================================================
+
     const [sales] = await db.execute(
       `SELECT COALESCE(SUM(total), 0) AS totalSales
        FROM orders
-       WHERE order_status != 'cancelled'`
+       WHERE LOWER(COALESCE(order_status, '')) <> 'cancelled'`
     );
 
-    // Low Stock Products
+    // =================================================
+    // LOW STOCK PRODUCTS
+    // Supports products with weight variants
+    // =================================================
+
     const [lowStock] = await db.execute(
       `SELECT COUNT(*) AS lowStockProducts
        FROM products p
        WHERE p.status = 'active'
        AND (
-         (NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = p.id)
-          AND p.stock_quantity <= 5)
-         OR EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = p.id AND pv.status = 'active' AND pv.stock_quantity <= 5)
+         (
+           NOT EXISTS (
+             SELECT 1
+             FROM product_variants pv
+             WHERE pv.product_id = p.id
+           )
+           AND p.stock_quantity <= 5
+         )
+         OR EXISTS (
+           SELECT 1
+           FROM product_variants pv
+           WHERE pv.product_id = p.id
+           AND pv.status = 'active'
+           AND pv.stock_quantity <= 5
+         )
        )`
     );
 
+    // Send dashboard statistics
     res.status(200).json({
       success: true,
       stats: {
-        totalProducts: products[0].totalProducts,
-        totalCategories: categories[0].totalCategories,
-        totalCustomers: customers[0].totalCustomers,
-        totalOrders: orders[0].totalOrders,
-        pendingOrders: pendingOrders[0].pendingOrders,
+        totalProducts: Number(products[0].totalProducts),
+        totalCategories: Number(categories[0].totalCategories),
+        totalCustomers: Number(customers[0].totalCustomers),
+
+        // Cancelled orders excluded
+        totalOrders: Number(orders[0].totalOrders),
+
+        // Only pending orders
+        pendingOrders: Number(pendingOrders[0].pendingOrders),
+
+        // Cancelled order sales excluded
         totalSales: Number(sales[0].totalSales),
-        lowStockProducts: lowStock[0].lowStockProducts,
+
+        lowStockProducts: Number(
+          lowStock[0].lowStockProducts
+        ),
       },
     });
-
   } catch (error) {
     console.error("Dashboard Stats Error:", error);
 
@@ -215,6 +260,10 @@ const getDashboardStats = async (req, res) => {
     });
   }
 };
+
+// =====================================================
+// EXPORT CONTROLLERS
+// =====================================================
 
 module.exports = {
   adminLogin,
