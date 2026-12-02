@@ -16,6 +16,7 @@ import {
   FiChevronDown,
   FiChevronUp,
   FiRefreshCw,
+  FiTrash2,
 } from "react-icons/fi";
 
 import Navbar from "../../components/customer/Navbar";
@@ -27,6 +28,8 @@ function Orders() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [expandedOrder, setExpandedOrder] = useState(null);
+  const [actionOrderId, setActionOrderId] = useState(null);
+  const [actionMessage, setActionMessage] = useState("");
 
   // ==========================================
   // LOAD ORDERS FROM DATABASE
@@ -68,6 +71,49 @@ function Orders() {
     setExpandedOrder((current) =>
       current === orderId ? null : orderId
     );
+  };
+
+  // ==========================================
+  // CUSTOMER ORDER ACTIONS
+  // ==========================================
+
+  const handleOrderAction = async (order, action) => {
+    const orderId = order.id;
+    const isCancel = action === "cancel";
+
+    const confirmed = window.confirm(
+      isCancel
+        ? "Cancel this order? The ordered stock will be returned to inventory."
+        : "Remove this order from your My Orders list? The shop will keep the order and payment records."
+    );
+
+    if (!confirmed) return;
+
+    try {
+      setActionOrderId(orderId);
+      setActionMessage("");
+
+      if (isCancel) {
+        await api.patch(`/orders/${orderId}/cancel`);
+      } else {
+        await api.delete(`/orders/${orderId}`);
+      }
+
+      setActionMessage(
+        isCancel
+          ? "Order cancelled and stock restored."
+          : "Order removed from your order history."
+      );
+
+      await fetchOrders();
+    } catch (err) {
+      setActionMessage(
+        err.response?.data?.message ||
+        "Unable to complete this order action."
+      );
+    } finally {
+      setActionOrderId(null);
+    }
   };
 
   // ==========================================
@@ -344,6 +390,12 @@ function Orders() {
         <section className="relative z-10 py-10 sm:py-14">
           <div className="max-w-[1100px] mx-auto px-5 lg:px-0">
 
+            {actionMessage && (
+              <div className="mb-5 rounded-xl border border-[#D4A63A]/30 bg-[#D4A63A]/10 px-4 py-3 text-sm text-[#D4A63A]">
+                {actionMessage}
+              </div>
+            )}
+
             <div className="space-y-5">
 
               {orders.map((order, index) => {
@@ -447,9 +499,33 @@ function Orders() {
                             </p>
                           </div>
 
-                          <button
+                          <div className="flex items-center gap-2">
+                            {String(order.order_status || "pending").toLowerCase() === "pending" && (
+                              <button
+                                type="button"
+                                disabled={actionOrderId === orderId}
+                                onClick={() => handleOrderAction(order, "cancel")}
+                                className="px-3 py-2 rounded-lg border border-red-500/30 bg-red-500/10 text-red-300 text-xs sm:text-sm font-semibold hover:bg-red-500/20 disabled:opacity-50"
+                              >
+                                {actionOrderId === orderId ? "Please wait..." : "Cancel Order"}
+                              </button>
+                            )}
+
+                            {["cancelled", "delivered"].includes(String(order.order_status || "").toLowerCase()) && (
+                              <button
+                                type="button"
+                                disabled={actionOrderId === orderId}
+                                onClick={() => handleOrderAction(order, "hide")}
+                                className="px-3 py-2 rounded-lg border border-[#333333] text-gray-300 text-xs sm:text-sm font-semibold hover:border-[#D4A63A] hover:text-[#D4A63A] disabled:opacity-50"
+                              >
+                                <FiTrash2 className="inline mr-1" size={14} />
+                                Remove
+                              </button>
+                            )}
+
+                            <button
                             type="button"
-                            onClick={() => toggleOrder(orderId)}
+                            onClick={() => toggleOrder(orderId)
                             className="w-10 h-10 rounded-xl border border-[#333333] flex items-center justify-center text-gray-400 hover:text-[#D4A63A] hover:border-[#D4A63A] transition-all"
                             aria-label="View order details"
                           >
@@ -459,6 +535,7 @@ function Orders() {
                               <FiChevronDown size={19} />
                             )}
                           </button>
+                          </div>
 
                         </div>
 
@@ -476,6 +553,42 @@ function Orders() {
                       >
 
                         <div className="p-5 sm:p-6">
+
+                          {/* SHIPPING STATUS TIMELINE */}
+                          <div className="mb-7 rounded-xl border border-[#292929] bg-[#101010] p-4 sm:p-5">
+                            <div className="flex items-center gap-2 mb-4">
+                              <FiTruck size={18} className="text-[#D4A63A]" />
+                              <h3 className="text-sm font-bold text-white">Shipping Status</h3>
+                            </div>
+
+                            {String(order.order_status || "pending").toLowerCase() === "cancelled" ? (
+                              <p className="text-sm text-red-300">This order has been cancelled.</p>
+                            ) : (
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                                {[
+                                  { key: "pending", label: "Order Placed" },
+                                  { key: "processing", label: "Processing" },
+                                  { key: "shipped", label: "Shipped" },
+                                  { key: "delivered", label: "Delivered" },
+                                ].map((step, stepIndex) => {
+                                  const stages = ["pending", "processing", "shipped", "delivered"];
+                                  const currentIndex = stages.indexOf(String(order.order_status || "pending").toLowerCase());
+                                  const complete = currentIndex >= stepIndex;
+
+                                  return (
+                                    <div key={step.key} className="flex items-center gap-2">
+                                      <span className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold ${complete ? "bg-[#D4A63A] text-black" : "bg-[#252525] text-gray-500"}`}>
+                                        {complete ? "✓" : stepIndex + 1}
+                                      </span>
+                                      <span className={`text-xs ${complete ? "text-[#D4A63A]" : "text-gray-500"}`}>
+                                        {step.label}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
 
                           {/* ORDER ITEMS */}
 
