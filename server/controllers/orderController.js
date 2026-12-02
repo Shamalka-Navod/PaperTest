@@ -564,10 +564,10 @@ const cancelMyOrder = async (req, res) => {
     await connection.beginTransaction();
 
     const [orders] = await connection.execute(
-      \`SELECT id, order_number, order_status
+      `SELECT id, order_number, order_status
        FROM orders
        WHERE id = ? AND user_id = ?
-       FOR UPDATE\`,
+       FOR UPDATE`,
       [orderId, userId]
     );
 
@@ -586,9 +586,9 @@ const cancelMyOrder = async (req, res) => {
     }
 
     const [items] = await connection.execute(
-      \`SELECT product_id, variant_id, quantity
+      `SELECT product_id, variant_id, quantity
        FROM order_items
-       WHERE order_id = ?\`,
+       WHERE order_id = ?`,
       [orderId]
     );
 
@@ -610,11 +610,11 @@ const cancelMyOrder = async (req, res) => {
           [next, item.variant_id]
         );
         await connection.execute(
-          \`INSERT INTO stock_movements
+          `INSERT INTO stock_movements
            (product_id, variant_id, change_quantity, previous_quantity, new_quantity, reason, admin_id)
-           VALUES (?, ?, ?, ?, ?, ?, NULL)\`,
+           VALUES (?, ?, ?, ?, ?, ?, NULL)`,
           [item.product_id, item.variant_id, quantity, previous, next,
-            \`Restock customer-cancelled order \${order.order_number}\`]
+            `Restock customer-cancelled order ${order.order_number}`]
         );
       } else {
         const [products] = await connection.execute(
@@ -630,11 +630,11 @@ const cancelMyOrder = async (req, res) => {
           [next, item.product_id]
         );
         await connection.execute(
-          \`INSERT INTO stock_movements
+          `INSERT INTO stock_movements
            (product_id, variant_id, change_quantity, previous_quantity, new_quantity, reason, admin_id)
-           VALUES (?, NULL, ?, ?, ?, ?, NULL)\`,
+           VALUES (?, NULL, ?, ?, ?, ?, NULL)`,
           [item.product_id, quantity, previous, next,
-            \`Restock customer-cancelled order \${order.order_number}\`]
+            `Restock customer-cancelled order ${order.order_number}`]
         );
       }
     }
@@ -693,8 +693,8 @@ const hideMyOrder = async (req, res) => {
     }
 
     await db.execute(
-      \`INSERT IGNORE INTO customer_hidden_orders (user_id, order_id)
-       VALUES (?, ?)\`,
+      `INSERT IGNORE INTO customer_hidden_orders (user_id, order_id)
+       VALUES (?, ?)`,
       [userId, orderId]
     );
 
