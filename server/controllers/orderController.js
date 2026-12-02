@@ -392,6 +392,12 @@ const getMyOrders = async (req, res) => {
         created_at
       FROM orders
       WHERE user_id = ?
+        AND NOT EXISTS (
+          SELECT 1
+          FROM customer_hidden_orders cho
+          WHERE cho.user_id = orders.user_id
+            AND cho.order_id = orders.id
+        )
       ORDER BY created_at DESC`,
       [userId]
     );
@@ -539,8 +545,177 @@ const getOrderById = async (req, res) => {
 };
 
 
+// =====================================================
+// CUSTOMER CANCEL ORDER (Pending orders only)
+// Restocks selected variant/product inside the same transaction.
+// =====================================================
+
+const cancelMyOrder = async (req, res) => {
+  const orderId = Number(req.params.id);
+  const userId = Number(req.user.id);
+  let connection;
+
+  if (!Number.isInteger(orderId) || orderId <= 0) {
+    return res.status(400).json({ success: false, message: "Invalid order ID." });
+  }
+
+  try {
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+
+    const [orders] = await connection.execute(
+      \`SELECT id, order_number, order_status
+       FROM orders
+       WHERE id = ? AND user_id = ?
+       FOR UPDATE\`,
+      [orderId, userId]
+    );
+
+    if (!orders.length) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: "Order not found." });
+    }
+
+    const order = orders[0];
+    if (String(order.order_status).toLowerCase() !== "pending") {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "Only pending orders can be cancelled from your account. Please contact the shop for other orders."
+      });
+    }
+
+    const [items] = await connection.execute(
+      \`SELECT product_id, variant_id, quantity
+       FROM order_items
+       WHERE order_id = ?\`,
+      [orderId]
+    );
+
+    for (const item of items) {
+      const quantity = Number(item.quantity || 0);
+      if (quantity <= 0) continue;
+
+      if (item.variant_id) {
+        const [variants] = await connection.execute(
+          "SELECT stock_quantity FROM product_variants WHERE id = ? FOR UPDATE",
+          [item.variant_id]
+        );
+        if (!variants.length) throw new Error("A product variant for this order was not found.");
+
+        const previous = Number(variants[0].stock_quantity || 0);
+        const next = previous + quantity;
+        await connection.execute(
+          "UPDATE product_variants SET stock_quantity = ? WHERE id = ?",
+          [next, item.variant_id]
+        );
+        await connection.execute(
+          \`INSERT INTO stock_movements
+           (product_id, variant_id, change_quantity, previous_quantity, new_quantity, reason, admin_id)
+           VALUES (?, ?, ?, ?, ?, ?, NULL)\`,
+          [item.product_id, item.variant_id, quantity, previous, next,
+            \`Restock customer-cancelled order \${order.order_number}\`]
+        );
+      } else {
+        const [products] = await connection.execute(
+          "SELECT stock_quantity FROM products WHERE id = ? FOR UPDATE",
+          [item.product_id]
+        );
+        if (!products.length) throw new Error("A product for this order was not found.");
+
+        const previous = Number(products[0].stock_quantity || 0);
+        const next = previous + quantity;
+        await connection.execute(
+          "UPDATE products SET stock_quantity = ? WHERE id = ?",
+          [next, item.product_id]
+        );
+        await connection.execute(
+          \`INSERT INTO stock_movements
+           (product_id, variant_id, change_quantity, previous_quantity, new_quantity, reason, admin_id)
+           VALUES (?, NULL, ?, ?, ?, ?, NULL)\`,
+          [item.product_id, quantity, previous, next,
+            \`Restock customer-cancelled order \${order.order_number}\`]
+        );
+      }
+    }
+
+    await connection.execute(
+      "UPDATE orders SET order_status = 'cancelled' WHERE id = ? AND user_id = ?",
+      [orderId, userId]
+    );
+
+    await connection.commit();
+    return res.json({
+      success: true,
+      message: "Order cancelled. Stock has been returned to inventory."
+    });
+  } catch (error) {
+    if (connection) await connection.rollback();
+    console.error("Customer Cancel Order Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Unable to cancel order."
+    });
+  } finally {
+    if (connection) connection.release();
+  }
+};
+
+// =====================================================
+// HIDE ORDER FROM CUSTOMER'S ORDER HISTORY
+// Keeps the original order, payment and stock records.
+// =====================================================
+
+const hideMyOrder = async (req, res) => {
+  const orderId = Number(req.params.id);
+  const userId = Number(req.user.id);
+
+  if (!Number.isInteger(orderId) || orderId <= 0) {
+    return res.status(400).json({ success: false, message: "Invalid order ID." });
+  }
+
+  try {
+    const [orders] = await db.execute(
+      "SELECT id, order_status FROM orders WHERE id = ? AND user_id = ? LIMIT 1",
+      [orderId, userId]
+    );
+
+    if (!orders.length) {
+      return res.status(404).json({ success: false, message: "Order not found." });
+    }
+
+    const status = String(orders[0].order_status || "").toLowerCase();
+    if (!["cancelled", "delivered"].includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: "You can remove an order from this list only after it is cancelled or delivered."
+      });
+    }
+
+    await db.execute(
+      \`INSERT IGNORE INTO customer_hidden_orders (user_id, order_id)
+       VALUES (?, ?)\`,
+      [userId, orderId]
+    );
+
+    return res.json({
+      success: true,
+      message: "Order removed from your order history. The store record has been kept."
+    });
+  } catch (error) {
+    console.error("Hide Customer Order Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to remove order from your history. Please run the customer order actions SQL."
+    });
+  }
+};
+
+
 module.exports = {
   createOrder,
   getMyOrders,
   getOrderById,
+  cancelMyOrder,
+  hideMyOrder,
 };
