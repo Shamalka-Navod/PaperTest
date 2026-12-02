@@ -525,7 +525,7 @@ function Orders() {
 
                             <button
                             type="button"
-                            onClick={() => toggleOrder(orderId)
+                            onClick={() => toggleOrder(orderId)}
                             className="w-10 h-10 rounded-xl border border-[#333333] flex items-center justify-center text-gray-400 hover:text-[#D4A63A] hover:border-[#D4A63A] transition-all"
                             aria-label="View order details"
                           >
