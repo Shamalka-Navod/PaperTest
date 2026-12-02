@@ -12,6 +12,8 @@ const {
   createOrder,
   getMyOrders,
   getOrderById,
+  cancelMyOrder,
+  hideMyOrder,
 } = require("../controllers/orderController");
 
 // Customer Authentication
@@ -22,6 +24,10 @@ router.post("/", createOrder);
 
 // Get all customer orders
 router.get("/", getMyOrders);
+
+// Customer order actions
+router.patch("/:id/cancel", cancelMyOrder);
+router.delete("/:id", hideMyOrder);
 
 // Get single order
 router.get("/:id", getOrderById);
