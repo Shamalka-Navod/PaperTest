@@ -305,21 +305,14 @@ const getAdminOrders = async (req, res) => {
   }
 };
 
-const updateAdminOrder = async (req, res) => {
-  const allowed = [
-    'pending',
-    'processing',
-    'shipped',
-    'delivered',
-    'cancelled'
-  ];
 
-  const status = String(req.body.order_status || '').toLowerCase();
+const deleteCancelledOrder = async (req, res) => {
+  const orderId = Number(req.params.id);
 
-  if (!allowed.includes(status)) {
+  if (!Number.isInteger(orderId) || orderId <= 0) {
     return res.status(400).json({
       success: false,
-      message: 'Invalid order status.'
+      message: "Invalid order ID.",
     });
   }
 
@@ -329,124 +322,293 @@ const updateAdminOrder = async (req, res) => {
     conn = await db.getConnection();
     await conn.beginTransaction();
 
-    const [orders] = await conn.execute(`
-      SELECT id, order_number, order_status
-      FROM orders
-      WHERE id = ?
-      FOR UPDATE
-    `, [req.params.id]);
+    const [orders] = await conn.execute(
+      `SELECT id, order_number, order_status
+       FROM orders
+       WHERE id = ?
+       FOR UPDATE`,
+      [orderId]
+    );
 
     if (!orders.length) {
-      throw new Error('Order not found.');
+      await conn.rollback();
+
+      return res.status(404).json({
+        success: false,
+        message: "Order not found.",
+      });
+    }
+
+    if (
+      String(orders[0].order_status).toLowerCase() !==
+      "cancelled"
+    ) {
+      await conn.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: "Only cancelled orders can be deleted.",
+      });
+    }
+
+    // Delete associated payment status history
+    await conn.execute(
+      `DELETE FROM payment_status_history
+       WHERE order_id = ?`,
+      [orderId]
+    );
+
+    // Delete order items
+    await conn.execute(
+      `DELETE FROM order_items
+       WHERE order_id = ?`,
+      [orderId]
+    );
+
+    // Delete the cancelled order itself
+    await conn.execute(
+      `DELETE FROM orders
+       WHERE id = ?`,
+      [orderId]
+    );
+
+    await conn.commit();
+
+    return res.json({
+      success: true,
+      message:
+        "Cancelled order deleted. Stock quantity was not changed.",
+    });
+  } catch (error) {
+    if (conn) {
+      await conn.rollback();
+    }
+
+    console.error("Delete Cancelled Order Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message:
+        error.message ||
+        "Unable to delete cancelled order.",
+    });
+  } finally {
+    if (conn) {
+      conn.release();
+    }
+  }
+};
+
+
+const updateAdminOrder = async (req, res) => {
+  const allowed = [
+    "pending",
+    "processing",
+    "shipped",
+    "delivered",
+    "cancelled",
+  ];
+
+  const status = String(
+    req.body.order_status || ""
+  ).toLowerCase();
+
+  if (!allowed.includes(status)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid order status.",
+    });
+  }
+
+  let conn;
+
+  try {
+    conn = await db.getConnection();
+    await conn.beginTransaction();
+
+    const [orders] = await conn.execute(
+      `SELECT
+         id,
+         order_number,
+         order_status,
+         stock_returned
+       FROM orders
+       WHERE id = ?
+       FOR UPDATE`,
+      [req.params.id]
+    );
+
+    if (!orders.length) {
+      throw new Error("Order not found.");
     }
 
     const order = orders[0];
 
-    if (order.order_status === 'cancelled' && status !== 'cancelled') {
+    // Do not reopen cancelled orders
+    if (
+      order.order_status === "cancelled" &&
+      status !== "cancelled"
+    ) {
       throw new Error(
-        'Cancelled orders cannot be reopened. Please create a new order instead.'
+        "Cancelled orders cannot be reopened."
       );
     }
 
-    // Restock only when order changes to cancelled.
-    if (status === 'cancelled' && order.order_status !== 'cancelled') {
-      const [items] = await conn.execute(`
-        SELECT product_id, variant_id, quantity
-        FROM order_items
-        WHERE order_id = ?
-      `, [order.id]);
+    // Restock only when cancellation happens
+    // AND stock has not already been returned
+    if (
+      status === "cancelled" &&
+      order.order_status !== "cancelled" &&
+      Number(order.stock_returned) !== 1
+    ) {
+      const [items] = await conn.execute(
+        `SELECT product_id, variant_id, quantity
+         FROM order_items
+         WHERE order_id = ?`,
+        [order.id]
+      );
 
       for (const item of items) {
         const qty = Number(item.quantity || 0);
 
-        if (item.variant_id) {
-          const [v] = await conn.execute(`
-            SELECT stock_quantity
-            FROM product_variants
-            WHERE id = ?
-            FOR UPDATE
-          `, [item.variant_id]);
+        if (qty <= 0) continue;
 
-          if (v.length) {
-            const before = Number(v[0].stock_quantity || 0);
+        if (item.variant_id) {
+          const [variants] = await conn.execute(
+            `SELECT stock_quantity
+             FROM product_variants
+             WHERE id = ?
+             FOR UPDATE`,
+            [item.variant_id]
+          );
+
+          if (variants.length) {
+            const before = Number(
+              variants[0].stock_quantity || 0
+            );
+
             const after = before + qty;
 
             await conn.execute(
-              'UPDATE product_variants SET stock_quantity = ? WHERE id = ?',
+              `UPDATE product_variants
+               SET stock_quantity = ?
+               WHERE id = ?`,
               [after, item.variant_id]
             );
 
-            await conn.execute(`
-              INSERT INTO stock_movements
-              (product_id, variant_id, change_quantity,
-               previous_quantity, new_quantity, reason, admin_id)
-              VALUES (?, ?, ?, ?, ?, ?, ?)
-            `, [
-              item.product_id,
-              item.variant_id,
-              qty,
-              before,
-              after,
-              `Restock cancelled order ${order.order_number}`,
-              req.user.id
-            ]);
+            await conn.execute(
+              `INSERT INTO stock_movements
+               (
+                 product_id,
+                 variant_id,
+                 change_quantity,
+                 previous_quantity,
+                 new_quantity,
+                 reason,
+                 admin_id
+               )
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              [
+                item.product_id,
+                item.variant_id,
+                qty,
+                before,
+                after,
+                `Admin cancelled order ${order.order_number}`,
+                req.user.id,
+              ]
+            );
           }
         } else {
-          const [p] = await conn.execute(`
-            SELECT stock_quantity
-            FROM products
-            WHERE id = ?
-            FOR UPDATE
-          `, [item.product_id]);
+          const [products] = await conn.execute(
+            `SELECT stock_quantity
+             FROM products
+             WHERE id = ?
+             FOR UPDATE`,
+            [item.product_id]
+          );
 
-          if (p.length) {
-            const before = Number(p[0].stock_quantity || 0);
+          if (products.length) {
+            const before = Number(
+              products[0].stock_quantity || 0
+            );
+
             const after = before + qty;
 
             await conn.execute(
-              'UPDATE products SET stock_quantity = ? WHERE id = ?',
+              `UPDATE products
+               SET stock_quantity = ?
+               WHERE id = ?`,
               [after, item.product_id]
             );
 
-            await conn.execute(`
-              INSERT INTO stock_movements
-              (product_id, variant_id, change_quantity,
-               previous_quantity, new_quantity, reason, admin_id)
-              VALUES (?, NULL, ?, ?, ?, ?, ?)
-            `, [
-              item.product_id,
-              qty,
-              before,
-              after,
-              `Restock cancelled order ${order.order_number}`,
-              req.user.id
-            ]);
+            await conn.execute(
+              `INSERT INTO stock_movements
+               (
+                 product_id,
+                 variant_id,
+                 change_quantity,
+                 previous_quantity,
+                 new_quantity,
+                 reason,
+                 admin_id
+               )
+               VALUES (?, NULL, ?, ?, ?, ?, ?)`,
+              [
+                item.product_id,
+                qty,
+                before,
+                after,
+                `Admin cancelled order ${order.order_number}`,
+                req.user.id,
+              ]
+            );
           }
         }
       }
+
+      // Mark stock returned
+      await conn.execute(
+        `UPDATE orders
+         SET stock_returned = 1
+         WHERE id = ?`,
+        [order.id]
+      );
     }
 
     await conn.execute(
-      'UPDATE orders SET order_status = ? WHERE id = ?',
+      `UPDATE orders
+       SET order_status = ?
+       WHERE id = ?`,
       [status, req.params.id]
     );
 
     await conn.commit();
 
-    res.json({ success: true, message: 'Order status updated.' });
+    return res.json({
+      success: true,
+      message: "Order status updated.",
+    });
   } catch (e) {
-    if (conn) await conn.rollback();
+    if (conn) {
+      await conn.rollback();
+    }
 
-    const bad = /not found|cannot be reopened/i.test(e.message);
+    const bad = /not found|cannot be reopened/i.test(
+      e.message
+    );
 
-    res.status(bad ? 400 : 500).json({
+    return res.status(bad ? 400 : 500).json({
       success: false,
-      message: e.message || 'Unable to update order status.'
+      message: e.message || "Unable to update order status.",
     });
   } finally {
-    if (conn) conn.release();
+    if (conn) {
+      conn.release();
+    }
   }
 };
+
 // CUSTOMERS
 const getCustomers = async (_req, res) => {
   try {
@@ -752,6 +914,32 @@ const updatePaymentStatus = async (req, res) => {
 };
 
 // =====================================================
+// CUSTOMER - GET ACTIVE PAYMENT METHODS
+// =====================================================
+
+const getActivePaymentMethods = async (_req, res) => {
+  try {
+    const [methods] = await db.execute(`
+      SELECT method_key, display_name, enabled, instructions, sort_order
+      FROM payment_method_settings
+      WHERE enabled = 1
+      ORDER BY sort_order ASC
+    `);
+
+    res.json({
+      success: true,
+      methods,
+    });
+  } catch (e) {
+    sendError(
+      res,
+      e,
+      "Unable to load available payment methods."
+    );
+  }
+};
+
+// =====================================================
 // PAYMENT METHODS
 // =====================================================
 
@@ -988,12 +1176,14 @@ module.exports = {
   deleteSupplier,
   getAdminOrders,
   updateAdminOrder,
+  deleteCancelledOrder,
   getCustomers,
   getCustomerDetails,
   updateCustomerStatus,
   getPayments,
   savePaymentMethod,
   getPaymentMethods,
+  getActivePaymentMethods,
   updatePaymentStatus,
   getReports,
   getShopSettings,

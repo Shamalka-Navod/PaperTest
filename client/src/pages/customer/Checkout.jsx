@@ -1,5 +1,5 @@
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 
@@ -30,7 +30,10 @@ function Checkout() {
     clearCart,
   } = useCart();
 
-  const [paymentMethod, setPaymentMethod] = useState("cod");
+  const [paymentMethods, setPaymentMethods] = useState([]);
+  const [paymentMethod, setPaymentMethod] = useState("");
+  const [isLoadingPaymentMethods, setIsLoadingPaymentMethods] = useState(true);
+  const [paymentMethodsError, setPaymentMethodsError] = useState("");
 
   const [orderPlaced, setOrderPlaced] = useState(false);
 
@@ -49,6 +52,57 @@ function Checkout() {
     city: "",
     postalCode: "",
   });
+
+  // =====================================================
+  // LOAD ACTIVE PAYMENT METHODS
+  // =====================================================
+
+  useEffect(() => {
+    let isMounted = true;
+
+    const loadPaymentMethods = async () => {
+      setIsLoadingPaymentMethods(true);
+      setPaymentMethodsError("");
+
+      try {
+        const response = await api.get("/payment-methods");
+        const methods = Array.isArray(response.data?.methods)
+          ? response.data.methods.filter(
+              (method) => Number(method.enabled) === 1
+            )
+          : [];
+
+        if (!isMounted) return;
+
+        setPaymentMethods(methods);
+        setPaymentMethod((current) => {
+          if (methods.some((method) => method.method_key === current)) {
+            return current;
+          }
+          return methods[0]?.method_key || "";
+        });
+      } catch (error) {
+        console.error("Load Payment Methods Error:", error);
+
+        if (isMounted) {
+          setPaymentMethods([]);
+          setPaymentMethod("");
+          setPaymentMethodsError(
+            error.response?.data?.message ||
+            "Unable to load payment methods. Please refresh and try again."
+          );
+        }
+      } finally {
+        if (isMounted) setIsLoadingPaymentMethods(false);
+      }
+    };
+
+    loadPaymentMethods();
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
 
   // =====================================================
   // ORDER TOTALS
@@ -88,6 +142,18 @@ function Checkout() {
 
     if (cart.length === 0) {
       setErrorMessage("Your cart is empty.");
+      return;
+    }
+
+    if (isLoadingPaymentMethods) {
+      setErrorMessage("Please wait while payment methods are loading.");
+      return;
+    }
+
+    if (!paymentMethod || !paymentMethods.some(
+      (method) => method.method_key === paymentMethod
+    )) {
+      setErrorMessage("Please select an available payment method.");
       return;
     }
 
@@ -871,145 +937,67 @@ function Checkout() {
 
               </div>
 
-              <div className="grid md:grid-cols-2 gap-4 mt-8">
-
-                {/* CASH ON DELIVERY */}
-
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod("cod")}
-                  className={`
-                    text-left
-                    p-5
-                    rounded-2xl
-                    border
-                    transition-all
-                    ${
-                      paymentMethod === "cod"
-                        ? "border-[#D4A63A] bg-[#D4A63A]/10"
-                        : "border-[#333333] bg-[#111111] hover:border-[#555]"
-                    }
-                  `}
-                >
-
-                  <div className="flex items-center justify-between">
-
-                    <div>
-
-                      <p className="font-bold">
-                        Cash on Delivery
-                      </p>
-
-                      <p className="text-gray-500 text-sm mt-2">
-                        Pay when your order arrives.
-                      </p>
-
-                    </div>
-
-                    <div
+              {isLoadingPaymentMethods ? (
+                <div className="mt-8 p-5 rounded-xl bg-[#111111] border border-[#333333] text-gray-400 flex items-center gap-3">
+                  <FiLoader className="animate-spin text-[#D4A63A]" size={18} />
+                  Loading available payment methods...
+                </div>
+              ) : paymentMethodsError ? (
+                <div className="mt-8 p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-400 text-sm">
+                  {paymentMethodsError}
+                </div>
+              ) : paymentMethods.length === 0 ? (
+                <div className="mt-8 p-4 rounded-xl bg-[#D4A63A]/5 border border-[#D4A63A]/20 text-gray-400 text-sm">
+                  No payment methods are currently available. Please contact the shop.
+                </div>
+              ) : (
+                <div className="grid md:grid-cols-2 gap-4 mt-8">
+                  {paymentMethods.map((method) => (
+                    <button
+                      key={method.method_key}
+                      type="button"
+                      onClick={() => {
+                        setPaymentMethod(method.method_key);
+                        setErrorMessage("");
+                      }}
                       className={`
-                        w-5
-                        h-5
-                        rounded-full
-                        border
-                        flex
-                        items-center
-                        justify-center
-                        ${
-                          paymentMethod === "cod"
-                            ? "border-[#D4A63A]"
-                            : "border-gray-600"
+                        text-left p-5 rounded-2xl border transition-all
+                        ${paymentMethod === method.method_key
+                          ? "border-[#D4A63A] bg-[#D4A63A]/10"
+                          : "border-[#333333] bg-[#111111] hover:border-[#555]"
                         }
                       `}
                     >
+                      <div className="flex items-center justify-between gap-4">
+                        <div>
+                          <p className="font-bold">
+                            {method.display_name}
+                          </p>
+                          {method.instructions && (
+                            <p className="text-gray-500 text-sm mt-2 whitespace-pre-line">
+                              {method.instructions}
+                            </p>
+                          )}
+                        </div>
 
-                      {paymentMethod === "cod" && (
-                        <div className="w-2.5 h-2.5 rounded-full bg-[#D4A63A]" />
-                      )}
-
-                    </div>
-
-                  </div>
-
-                </button>
-
-                {/* ONLINE PAYMENT */}
-
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod("online")}
-                  className={`
-                    text-left
-                    p-5
-                    rounded-2xl
-                    border
-                    transition-all
-                    ${
-                      paymentMethod === "online"
-                        ? "border-[#D4A63A] bg-[#D4A63A]/10"
-                        : "border-[#333333] bg-[#111111] hover:border-[#555]"
-                    }
-                  `}
-                >
-
-                  <div className="flex items-center justify-between">
-
-                    <div>
-
-                      <p className="font-bold">
-                        Online Payment
-                      </p>
-
-                      <p className="text-gray-500 text-sm mt-2">
-                        Secure card payment.
-                      </p>
-
-                    </div>
-
-                    <div
-                      className={`
-                        w-5
-                        h-5
-                        rounded-full
-                        border
-                        flex
-                        items-center
-                        justify-center
-                        ${
-                          paymentMethod === "online"
+                        <div className={`w-5 h-5 shrink-0 rounded-full border flex items-center justify-center ${
+                          paymentMethod === method.method_key
                             ? "border-[#D4A63A]"
                             : "border-gray-600"
-                        }
-                      `}
-                    >
+                        }`}>
+                          {paymentMethod === method.method_key && (
+                            <div className="w-2.5 h-2.5 rounded-full bg-[#D4A63A]" />
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
 
-                      {paymentMethod === "online" && (
-                        <div className="w-2.5 h-2.5 rounded-full bg-[#D4A63A]" />
-                      )}
-
-                    </div>
-
-                  </div>
-
-                </button>
-
-              </div>
-
-              {paymentMethod === "online" && (
-                <div
-                  className="
-                    mt-5
-                    p-4
-                    rounded-xl
-                    bg-[#D4A63A]/5
-                    border
-                    border-[#D4A63A]/20
-                    text-gray-400
-                    text-sm
-                  "
-                >
-                  Online payment gateway is not connected yet.
-                  The order will be saved as pending payment.
+              {paymentMethod === "online_payment" && (
+                <div className="mt-5 p-4 rounded-xl bg-[#D4A63A]/5 border border-[#D4A63A]/20 text-gray-400 text-sm">
+                  Online payment gateway is not connected yet. The order will be saved as pending payment.
                 </div>
               )}
 
@@ -1152,7 +1140,7 @@ function Checkout() {
 
               <button
                 type="submit"
-                disabled={isSubmitting || cart.length === 0}
+                disabled={isSubmitting || cart.length === 0 || isLoadingPaymentMethods || paymentMethods.length === 0 || !paymentMethod}
                 className="
                   w-full
                   h-14

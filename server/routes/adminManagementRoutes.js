@@ -24,6 +24,7 @@ router.delete("/suppliers/:id", c.deleteSupplier);
 // Existing order routes
 router.get("/orders", c.getAdminOrders);
 router.patch("/orders/:id/status", c.updateAdminOrder);
+router.delete("/orders/:id", c.deleteCancelledOrder);
 
 // Customer routes
 router.get("/customers", c.getCustomers);

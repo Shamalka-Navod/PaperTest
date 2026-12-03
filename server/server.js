@@ -3,6 +3,7 @@ const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
 const path = require("path");
+
 require("dotenv").config();
 
 // =====================================================
@@ -51,6 +52,7 @@ const orderRoutes = require("./routes/orderRoutes");
 const categoryRoutes = require("./routes/categoryRoutes");
 const productRoutes = require("./routes/productRoutes");
 const adminManagementRoutes = require("./routes/adminManagementRoutes");
+const paymentMethodRoutes = require("./routes/paymentMethodRoutes");
 // =====================================================
 // API ROUTES
 // =====================================================
@@ -62,6 +64,7 @@ app.use("/api/orders", orderRoutes);
 app.use("/api/categories", categoryRoutes);
 app.use("/api/products", productRoutes);
 app.use("/api/admin-management", adminManagementRoutes);
+app.use("/api/payment-methods", paymentMethodRoutes);
 // =====================================================
 // ROOT TEST ROUTE
 // =====================================================

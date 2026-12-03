@@ -11,12 +11,7 @@ const createOrder = async (req, res) => {
 
   try {
     const userId = req.user.id;
-
-    const {
-      customer,
-      items,
-      paymentMethod,
-    } = req.body;
+    const { customer, items, paymentMethod } = req.body;
 
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
@@ -32,14 +27,19 @@ const createOrder = async (req, res) => {
       });
     }
 
-    if (!["cod", "online"].includes(paymentMethod)) {
+    const allowedPaymentMethods = [
+      "cash_on_delivery",
+      "online_payment",
+      "bank_transfer",
+    ];
+
+    if (!allowedPaymentMethods.includes(paymentMethod)) {
       return res.status(400).json({
         success: false,
         message: "Invalid payment method.",
       });
     }
 
-    // Validate quantities and product IDs
     for (const item of items) {
       if (
         !Number.isInteger(Number(item.product_id)) ||
@@ -57,13 +57,25 @@ const createOrder = async (req, res) => {
     connection = await db.getConnection();
     await connection.beginTransaction();
 
+    // Validate active payment method
+    const [activeMethods] = await connection.execute(
+      `SELECT method_key
+       FROM payment_method_settings
+       WHERE method_key = ? AND enabled = 1
+       LIMIT 1`,
+      [paymentMethod]
+    );
+
+    if (activeMethods.length === 0) {
+      throw new Error(
+        "This payment method is currently unavailable. Please select another method."
+      );
+    }
+
     let subtotal = 0;
     const verifiedItems = [];
 
-    // -----------------------------------------------
-    // VERIFY PRODUCTS AND LOCK STOCK ROWS
-    // -----------------------------------------------
-
+    // Verify products and lock stock rows
     for (const item of items) {
       const productId = Number(item.product_id);
       const quantity = Number(item.quantity);
@@ -73,9 +85,7 @@ const createOrder = async (req, res) => {
       let weight = null;
       let variantId = null;
 
-      if (item.variant_id !== null &&
-          item.variant_id !== undefined) {
-
+      if (item.variant_id !== null && item.variant_id !== undefined) {
         variantId = Number(item.variant_id);
 
         if (!Number.isInteger(variantId) || variantId <= 0) {
@@ -83,14 +93,8 @@ const createOrder = async (req, res) => {
         }
 
         const [variants] = await connection.execute(
-          `SELECT
-             id,
-             product_id,
-             weight,
-             price,
-             discount_price,
-             stock_quantity,
-             status
+          `SELECT id, product_id, weight, price,
+                  discount_price, stock_quantity, status
            FROM product_variants
            WHERE id = ? AND product_id = ?
            FOR UPDATE`,
@@ -117,17 +121,10 @@ const createOrder = async (req, res) => {
           Number(variant.discount_price) > 0
             ? Number(variant.discount_price)
             : Number(variant.price);
-
       } else {
-        // Legacy products without variants
         const [products] = await connection.execute(
-          `SELECT
-             id,
-             name,
-             price,
-             discount_price,
-             stock_quantity,
-             status
+          `SELECT id, name, price, discount_price,
+                  stock_quantity, status
            FROM products
            WHERE id = ?
            FOR UPDATE`,
@@ -155,7 +152,7 @@ const createOrder = async (req, res) => {
 
       if (availableStock < quantity) {
         throw new Error(
-          `Insufficient stock for ${weight || "selected product"}. Available stock: ${availableStock}.`
+          `Insufficient stock. Available stock: ${availableStock}.`
         );
       }
 
@@ -182,37 +179,21 @@ const createOrder = async (req, res) => {
       });
     }
 
-    // -----------------------------------------------
-    // DELIVERY FEE
-    // -----------------------------------------------
-
+    // Delivery fee
     const deliveryFee = subtotal >= 5000 ? 0 : 350;
 
     const total = Number(
       (subtotal + deliveryFee).toFixed(2)
     );
 
-    // -----------------------------------------------
-    // CREATE ORDER
-    // -----------------------------------------------
-
+    // Create order
     const orderNumber =
       `PT-${Date.now()}-${crypto.randomBytes(3)
         .toString("hex")
         .toUpperCase()}`;
 
-    const paymentMethodDb =
-      paymentMethod === "cod"
-        ? "cash_on_delivery"
-        : "online";
-
-    const shippingAddress = String(
-      customer.address
-    ).trim();
-
-    const shippingCity = String(
-      customer.city
-    ).trim();
+    const shippingAddress = String(customer.address).trim();
+    const shippingCity = String(customer.city).trim();
 
     const postalCode = customer.postalCode
       ? String(customer.postalCode).trim()
@@ -238,7 +219,7 @@ const createOrder = async (req, res) => {
         subtotal,
         deliveryFee,
         total,
-        paymentMethodDb,
+        paymentMethod,
         shippingAddress,
         shippingCity,
         postalCode,
@@ -247,10 +228,7 @@ const createOrder = async (req, res) => {
 
     const orderId = orderResult.insertId;
 
-    // -----------------------------------------------
-    // INSERT ORDER ITEMS AND REDUCE STOCK
-    // -----------------------------------------------
-
+    // Insert order items and reduce stock
     for (const item of verifiedItems) {
       await connection.execute(
         `INSERT INTO order_items (
@@ -274,7 +252,6 @@ const createOrder = async (req, res) => {
       );
 
       if (item.variantId !== null) {
-        // Reduce selected variant stock only
         const [updateResult] = await connection.execute(
           `UPDATE product_variants
            SET stock_quantity = stock_quantity - ?
@@ -290,12 +267,9 @@ const createOrder = async (req, res) => {
         );
 
         if (updateResult.affectedRows !== 1) {
-          throw new Error(
-            "Unable to update variant stock. Please try again."
-          );
+          throw new Error("Unable to update variant stock.");
         }
       } else {
-        // Legacy product stock
         const [updateResult] = await connection.execute(
           `UPDATE products
            SET stock_quantity = stock_quantity - ?
@@ -309,16 +283,15 @@ const createOrder = async (req, res) => {
         );
 
         if (updateResult.affectedRows !== 1) {
-          throw new Error(
-            "Unable to update product stock. Please try again."
-          );
+          throw new Error("Unable to update product stock.");
         }
       }
 
-      // Record the order stock movement in the same transaction.
+      // Record stock movement
       await connection.execute(
         `INSERT INTO stock_movements
-          (product_id, variant_id, change_quantity, previous_quantity, new_quantity, reason, admin_id)
+          (product_id, variant_id, change_quantity,
+           previous_quantity, new_quantity, reason, admin_id)
          VALUES (?, ?, ?, ?, ?, ?, NULL)`,
         [
           item.productId,
@@ -342,13 +315,12 @@ const createOrder = async (req, res) => {
         subtotal,
         delivery_fee: deliveryFee,
         total,
-        payment_method: paymentMethodDb,
+        payment_method: paymentMethod,
         payment_status: "pending",
         order_status: "pending",
         items: verifiedItems,
       },
     });
-
   } catch (error) {
     if (connection) {
       await connection.rollback();
@@ -360,7 +332,6 @@ const createOrder = async (req, res) => {
       success: false,
       message: error.message || "Unable to place order.",
     });
-
   } finally {
     if (connection) {
       connection.release();
@@ -378,27 +349,19 @@ const getMyOrders = async (req, res) => {
 
     const [orders] = await db.execute(
       `SELECT
-        id,
-        order_number,
-        subtotal,
-        delivery_fee,
-        total,
-        payment_method,
-        payment_status,
-        order_status,
-        shipping_address,
-        shipping_city,
-        shipping_postal_code,
-        created_at
-      FROM orders
-      WHERE user_id = ?
-        AND NOT EXISTS (
-          SELECT 1
-          FROM customer_hidden_orders cho
-          WHERE cho.user_id = orders.user_id
-            AND cho.order_id = orders.id
-        )
-      ORDER BY created_at DESC`,
+        id, order_number, subtotal, delivery_fee, total,
+        payment_method, payment_status, order_status,
+        shipping_address, shipping_city,
+        shipping_postal_code, created_at
+       FROM orders
+       WHERE user_id = ?
+       AND NOT EXISTS (
+         SELECT 1
+         FROM customer_hidden_orders cho
+         WHERE cho.user_id = orders.user_id
+         AND cho.order_id = orders.id
+       )
+       ORDER BY created_at DESC`,
       [userId]
     );
 
@@ -415,23 +378,23 @@ const getMyOrders = async (req, res) => {
     const placeholders = orderIds.map(() => "?").join(",");
 
     const [items] = await db.execute(
-  `SELECT
-      oi.id,
-      oi.order_id,
-      oi.product_id,
-      oi.variant_id,
-      oi.weight,
-      oi.quantity,
-      oi.unit_price,
-      oi.subtotal,
-      p.name AS product_name,
-      p.image AS product_image
-   FROM order_items oi
-   LEFT JOIN products p ON oi.product_id = p.id
-   WHERE oi.order_id IN (${placeholders})
-   ORDER BY oi.id ASC`,
-  orderIds
-);
+      `SELECT
+        oi.id,
+        oi.order_id,
+        oi.product_id,
+        oi.variant_id,
+        oi.weight,
+        oi.quantity,
+        oi.unit_price,
+        oi.subtotal,
+        p.name AS product_name,
+        p.image AS product_image
+       FROM order_items oi
+       LEFT JOIN products p ON oi.product_id = p.id
+       WHERE oi.order_id IN (${placeholders})
+       ORDER BY oi.id ASC`,
+      orderIds
+    );
 
     const formattedOrders = orders.map((order) => ({
       ...order,
@@ -446,7 +409,6 @@ const getMyOrders = async (req, res) => {
       totalOrders: formattedOrders.length,
       orders: formattedOrders,
     });
-
   } catch (error) {
     console.error("Get Customer Orders Error:", error);
 
@@ -461,13 +423,11 @@ const getMyOrders = async (req, res) => {
 // GET SINGLE ORDER DETAILS
 // =====================================================
 
-
 const getOrderById = async (req, res) => {
   try {
     const userId = req.user.id;
     const orderId = req.params.id;
 
-    // Validate order ID
     if (!/^\d+$/.test(orderId)) {
       return res.status(400).json({
         success: false,
@@ -475,25 +435,15 @@ const getOrderById = async (req, res) => {
       });
     }
 
-    // Get order belonging to logged-in customer
     const [orders] = await db.execute(
       `SELECT
-        id,
-        order_number,
-        subtotal,
-        delivery_fee,
-        total,
-        payment_method,
-        payment_status,
-        order_status,
-        shipping_address,
-        shipping_city,
-        shipping_postal_code,
-        created_at,
-        updated_at
-      FROM orders
-      WHERE id = ? AND user_id = ?
-      LIMIT 1`,
+        id, order_number, subtotal, delivery_fee, total,
+        payment_method, payment_status, order_status,
+        shipping_address, shipping_city,
+        shipping_postal_code, created_at, updated_at
+       FROM orders
+       WHERE id = ? AND user_id = ?
+       LIMIT 1`,
       [orderId, userId]
     );
 
@@ -504,7 +454,6 @@ const getOrderById = async (req, res) => {
       });
     }
 
-    // Get order items including selected weight
     const [items] = await db.execute(
       `SELECT
         oi.id,
@@ -517,11 +466,10 @@ const getOrderById = async (req, res) => {
         oi.subtotal,
         p.name AS product_name,
         p.image AS product_image
-      FROM order_items oi
-      LEFT JOIN products p
-        ON oi.product_id = p.id
-      WHERE oi.order_id = ?
-      ORDER BY oi.id ASC`,
+       FROM order_items oi
+       LEFT JOIN products p ON oi.product_id = p.id
+       WHERE oi.order_id = ?
+       ORDER BY oi.id ASC`,
       [orderId]
     );
 
@@ -533,7 +481,6 @@ const getOrderById = async (req, res) => {
         items,
       },
     });
-
   } catch (error) {
     console.error("Get Order Details Error:", error);
 
@@ -544,27 +491,31 @@ const getOrderById = async (req, res) => {
   }
 };
 
-
 // =====================================================
-// CUSTOMER CANCEL ORDER (Pending orders only)
-// Restocks selected variant/product inside the same transaction.
+// CUSTOMER CANCEL ORDER
+// Restores stock inside the same transaction.
 // =====================================================
 
 const cancelMyOrder = async (req, res) => {
   const orderId = Number(req.params.id);
   const userId = Number(req.user.id);
+
   let connection;
 
   if (!Number.isInteger(orderId) || orderId <= 0) {
-    return res.status(400).json({ success: false, message: "Invalid order ID." });
+    return res.status(400).json({
+      success: false,
+      message: "Invalid order ID.",
+    });
   }
 
   try {
     connection = await db.getConnection();
     await connection.beginTransaction();
 
+    // Lock order row
     const [orders] = await connection.execute(
-      `SELECT id, order_number, order_status
+      `SELECT id, order_number, order_status, stock_returned
        FROM orders
        WHERE id = ? AND user_id = ?
        FOR UPDATE`,
@@ -573,97 +524,158 @@ const cancelMyOrder = async (req, res) => {
 
     if (!orders.length) {
       await connection.rollback();
-      return res.status(404).json({ success: false, message: "Order not found." });
-    }
 
-    const order = orders[0];
-    if (String(order.order_status).toLowerCase() !== "pending") {
-      await connection.rollback();
-      return res.status(400).json({
+      return res.status(404).json({
         success: false,
-        message: "Only pending orders can be cancelled from your account. Please contact the shop for other orders."
+        message: "Order not found.",
       });
     }
 
-    const [items] = await connection.execute(
-      `SELECT product_id, variant_id, quantity
-       FROM order_items
-       WHERE order_id = ?`,
-      [orderId]
-    );
+    const order = orders[0];
 
-    for (const item of items) {
-      const quantity = Number(item.quantity || 0);
-      if (quantity <= 0) continue;
+    if (String(order.order_status).toLowerCase() !== "pending") {
+      await connection.rollback();
 
-      if (item.variant_id) {
-        const [variants] = await connection.execute(
-          "SELECT stock_quantity FROM product_variants WHERE id = ? FOR UPDATE",
-          [item.variant_id]
-        );
-        if (!variants.length) throw new Error("A product variant for this order was not found.");
+      return res.status(400).json({
+        success: false,
+        message:
+          "Only pending orders can be cancelled. Please contact the shop for other orders.",
+      });
+    }
 
-        const previous = Number(variants[0].stock_quantity || 0);
-        const next = previous + quantity;
-        await connection.execute(
-          "UPDATE product_variants SET stock_quantity = ? WHERE id = ?",
-          [next, item.variant_id]
-        );
-        await connection.execute(
-          `INSERT INTO stock_movements
-           (product_id, variant_id, change_quantity, previous_quantity, new_quantity, reason, admin_id)
-           VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-          [item.product_id, item.variant_id, quantity, previous, next,
-            `Restock customer-cancelled order ${order.order_number}`]
-        );
-      } else {
-        const [products] = await connection.execute(
-          "SELECT stock_quantity FROM products WHERE id = ? FOR UPDATE",
-          [item.product_id]
-        );
-        if (!products.length) throw new Error("A product for this order was not found.");
+    // Restore stock only once
+    if (Number(order.stock_returned) !== 1) {
+      const [items] = await connection.execute(
+        `SELECT product_id, variant_id, quantity
+         FROM order_items
+         WHERE order_id = ?`,
+        [orderId]
+      );
 
-        const previous = Number(products[0].stock_quantity || 0);
-        const next = previous + quantity;
-        await connection.execute(
-          "UPDATE products SET stock_quantity = ? WHERE id = ?",
-          [next, item.product_id]
-        );
-        await connection.execute(
-          `INSERT INTO stock_movements
-           (product_id, variant_id, change_quantity, previous_quantity, new_quantity, reason, admin_id)
-           VALUES (?, NULL, ?, ?, ?, ?, NULL)`,
-          [item.product_id, quantity, previous, next,
-            `Restock customer-cancelled order ${order.order_number}`]
-        );
+      for (const item of items) {
+        const quantity = Number(item.quantity || 0);
+
+        if (quantity <= 0) continue;
+
+        if (item.variant_id) {
+          const [variants] = await connection.execute(
+            `SELECT stock_quantity
+             FROM product_variants
+             WHERE id = ?
+             FOR UPDATE`,
+            [item.variant_id]
+          );
+
+          if (!variants.length) {
+            throw new Error("Product variant not found.");
+          }
+
+          const previous = Number(
+            variants[0].stock_quantity || 0
+          );
+
+          const next = previous + quantity;
+
+          await connection.execute(
+            `UPDATE product_variants
+             SET stock_quantity = ?
+             WHERE id = ?`,
+            [next, item.variant_id]
+          );
+
+          await connection.execute(
+            `INSERT INTO stock_movements
+              (product_id, variant_id, change_quantity,
+               previous_quantity, new_quantity, reason, admin_id)
+             VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+            [
+              item.product_id,
+              item.variant_id,
+              quantity,
+              previous,
+              next,
+              `Customer cancelled order ${order.order_number}`,
+            ]
+          );
+        } else {
+          const [products] = await connection.execute(
+            `SELECT stock_quantity
+             FROM products
+             WHERE id = ?
+             FOR UPDATE`,
+            [item.product_id]
+          );
+
+          if (!products.length) {
+            throw new Error("Product not found.");
+          }
+
+          const previous = Number(
+            products[0].stock_quantity || 0
+          );
+
+          const next = previous + quantity;
+
+          await connection.execute(
+            `UPDATE products
+             SET stock_quantity = ?
+             WHERE id = ?`,
+            [next, item.product_id]
+          );
+
+          await connection.execute(
+            `INSERT INTO stock_movements
+              (product_id, variant_id, change_quantity,
+               previous_quantity, new_quantity, reason, admin_id)
+             VALUES (?, NULL, ?, ?, ?, ?, NULL)`,
+            [
+              item.product_id,
+              quantity,
+              previous,
+              next,
+              `Customer cancelled order ${order.order_number}`,
+            ]
+          );
+        }
       }
     }
 
+    // Mark cancelled and stock returned
     await connection.execute(
-      "UPDATE orders SET order_status = 'cancelled' WHERE id = ? AND user_id = ?",
+      `UPDATE orders
+       SET order_status = 'cancelled',
+           stock_returned = 1
+       WHERE id = ? AND user_id = ?`,
       [orderId, userId]
     );
 
     await connection.commit();
+
     return res.json({
       success: true,
-      message: "Order cancelled. Stock has been returned to inventory."
+      message: "Order cancelled. Stock has been returned to inventory.",
     });
   } catch (error) {
-    if (connection) await connection.rollback();
+    if (connection) {
+      await connection.rollback();
+    }
+
     console.error("Customer Cancel Order Error:", error);
+
     return res.status(500).json({
       success: false,
-      message: error.message || "Unable to cancel order."
+      message: error.message || "Unable to cancel order.",
     });
   } finally {
-    if (connection) connection.release();
+    if (connection) {
+      connection.release();
+    }
   }
 };
 
 // =====================================================
-// HIDE ORDER FROM CUSTOMER'S ORDER HISTORY
-// Keeps the original order, payment and stock records.
+// HIDE ORDER FROM CUSTOMER ORDER HISTORY
+// Keeps original order, payment and stock records.
 // =====================================================
 
 const hideMyOrder = async (req, res) => {
@@ -671,46 +683,66 @@ const hideMyOrder = async (req, res) => {
   const userId = Number(req.user.id);
 
   if (!Number.isInteger(orderId) || orderId <= 0) {
-    return res.status(400).json({ success: false, message: "Invalid order ID." });
+    return res.status(400).json({
+      success: false,
+      message: "Invalid order ID.",
+    });
   }
 
   try {
     const [orders] = await db.execute(
-      "SELECT id, order_status FROM orders WHERE id = ? AND user_id = ? LIMIT 1",
+      `SELECT id, order_status
+       FROM orders
+       WHERE id = ? AND user_id = ?
+       LIMIT 1`,
       [orderId, userId]
     );
 
     if (!orders.length) {
-      return res.status(404).json({ success: false, message: "Order not found." });
+      return res.status(404).json({
+        success: false,
+        message: "Order not found.",
+      });
     }
 
-    const status = String(orders[0].order_status || "").toLowerCase();
+    const status = String(
+      orders[0].order_status || ""
+    ).toLowerCase();
+
     if (!["cancelled", "delivered"].includes(status)) {
       return res.status(400).json({
         success: false,
-        message: "You can remove an order from this list only after it is cancelled or delivered."
+        message:
+          "You can remove an order from this list only after it is cancelled or delivered.",
       });
     }
 
     await db.execute(
-      `INSERT IGNORE INTO customer_hidden_orders (user_id, order_id)
+      `INSERT IGNORE INTO customer_hidden_orders
+       (user_id, order_id)
        VALUES (?, ?)`,
       [userId, orderId]
     );
 
     return res.json({
       success: true,
-      message: "Order removed from your order history. The store record has been kept."
+      message:
+        "Order removed from your order history. The store record has been kept.",
     });
   } catch (error) {
     console.error("Hide Customer Order Error:", error);
+
     return res.status(500).json({
       success: false,
-      message: "Unable to remove order from your history. Please run the customer order actions SQL."
+      message:
+        "Unable to remove order from your history. Please run the customer order actions SQL.",
     });
   }
 };
 
+// =====================================================
+// EXPORT CONTROLLERS
+// =====================================================
 
 module.exports = {
   createOrder,
